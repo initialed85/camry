@@ -45,8 +45,36 @@ So when you check "how is Camry going": `needs tracking` rows sitting around for
 
 Two CronJobs in namespace `camry` run off the same configmap `prune`:
 
-- **`prune`** (daily) deletes `/srv/media` files and `detection`/`video` rows older than 14 days, VACUUMs/ANALYZEs, then applies `fix.sql`.
+- **`prune`** (daily, `30 1 * * *`) deletes `/srv/media` files and `detection`/`audio_event`/`video` rows, VACUUMs/ANALYZEs, then applies `fix.sql`. It does **not** delete `track`, and the media window and the row window are not the same number (see the retention asymmetry below).
 - **`video-fix`** (hourly, `15 * * * *`) applies `fix.sql` and drops leaked publications. No media deletes, no VACUUM.
+
+## Timeline projections, and why migrations are append-only
+
+The date-slider strip reads two hand-written endpoints (`GET /api/custom/detection-timeline`, `GET /api/custom/audio-timeline`, `internal/timeline/timeline.go`) backed by `timeline.detection_hour` — a **materialized view** — and `public.v_audio_event_hour` — a plain view. An hourly `timeline-refresh` CronJob (configmap `timeline-refresh`, `refresh.sql`) runs `REFRESH MATERIALIZED VIEW CONCURRENTLY timeline.detection_hour`.
+
+**A materialized view's definition is frozen at creation, and golang-migrate runs each version exactly once.** So editing a migration file that has already been applied changes nothing wherever it was applied: `schema_migrations` holds one row per version and only versions *above* the recorded one replay. Retiming a horizon therefore needs a **new** migration, never an edit. The CI step `migrations-are-append-only` (`.woodpecker/ci.yaml`) fails any push that modifies or deletes a file under `database/migrations`.
+
+This is what made the strip look broken. `a79265a` retimed `00010_detection_timeline` from `interval '7 days'` to `'14 days'` in place, three days after the retention change. dev was already at version 13, so 00010 never re-ran, the matview kept its 7-day horizon, and `timeline-refresh` recomputed the stale definition faithfully every hour. Measured on dev 2026-11-04:
+
+```text
+timeline.detection_hour      oldest bucket  2026-10-28 14:00Z   446 rows   (definition said '7 days')
+public.detection             oldest seen_at 2026-10-25 17:29Z   27,309,118 rows
+public.v_audio_event_hour    oldest bucket  2026-10-25 17:00Z   714 rows   (plain view, unwindowed)
+/srv/media                   oldest segment 2026-10-27T01:29+08   153,876 files
+schema_migrations            version 13, dirty false
+```
+
+The asymmetry *is* the symptom: the audio strip reaches 25 Oct, the detection/objects strip stops at 28 Oct. `00014_detection_timeline_14_days` is the fix (drop + recreate with `'14 days'`, `WITH NO DATA`, the unique `(bucket, camera_id)` index `REFRESH ... CONCURRENTLY` needs). Its `.down.sql` restores 00010's **original** definition, not 00010's current file, because the file no longer describes the live object. The refresh is deliberately not in the migration — a plain refresh holds `ACCESS EXCLUSIVE` on the strip endpoint's only read path for the whole aggregate (~110 s measured over 27M detections); the hourly job fills it.
+
+Migrations reach the cluster by hand: `./migrate.sh` (golang-migrate CLI, `file://./database/migrations`). Nothing in the Camry manifests or images runs them, so a committed migration is not an applied migration until someone runs it. dev is at **version 14**. Camry only actually runs on `home-dev`; `camry` namespaces exist in `home-prod`/`home-prod-next` but are empty.
+
+**Retention asymmetry measured on dev 2026-11-04** (the 7→14 change landed as home-ops `80cfacf` + camry `a79265a`, and moved only three `interval`s in `prune.sql`):
+
+- `prune.sql` deletes `detection`, `audio_event` and `video` at **14 days**.
+- The `prune-media` container in the same CronJob is still `find . -maxdepth 1 -mtime +7 -type f -delete` → **7 days** of footage for 14 days of rows, i.e. days 8-14 the table shows rows with no file behind them.
+- `track` is deleted by nothing: 200,613 live rows, oldest live `started_at` 2026-10-14, ~10k arriving a day. So the strip's oldest buckets answer `detection_count: 0` with `object_count: 5..31` — object bars for hours whose detections and footage are gone. `detection_track_id_fkey` is `confdeltype 'a'` (NO ACTION), so nothing cascades, and `prune.sql` runs with `session_replication_role = replica`, which disables the FK rather than protecting it.
+
+Those three are home-ops manifest fixes (the `prune` CronJob and its configmap), not Camry code; they were delegated to the home-ops owner on 2026-11-04. Verify rather than trust this bullet if you are reading it later: `kubectl --context home-dev -n camry get cronjob prune -o yaml`, then `select min(seen_at) from detection`, `select min(started_at) from track`, and the oldest file in `/srv/media`.
 
 `fix.sql` is the **high-res mirror only** (home-ops `f6ecea0`). It copies a finished low-res row's `status`, `detection_summary`, `track_summary`, and `object_tracker_claimed_until` onto the stranded high-res sibling, gated on the low-res side being `needs tracking` and the sibling still `needs detection`/`detecting`, so it cannot touch live work. It has no requeue:
 

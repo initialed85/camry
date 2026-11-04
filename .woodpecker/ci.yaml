@@ -36,6 +36,44 @@ steps:
       # these two are the whole documented build path, so they should at least parse after an edit
       - bash -n build.sh build-tag-and-push.sh
 
+  - name: migrations-are-append-only
+    image: docker.io/library/golang:1.26
+    commands:
+      # golang-migrate runs each version once. It records one row per version in schema_migrations and
+      # replays only versions above the recorded one, so editing a migration that has already run in some
+      # database changes nothing there - the live object keeps whatever the original run made.
+      #
+      # This is not hypothetical: a79265a retimed 00010_detection_timeline from 7 days to 14 in place,
+      # dev was already at version 13, and the materialized view kept its 7-day horizon. The hourly
+      # refresh then faithfully recomputed the stale definition, which is why the detection/objects strip
+      # stopped at 28 Oct while the tables and the audio strip reached 25 Oct. See migration 00014.
+      #
+      # The gate is therefore "migrations are append-only": a horizon or schema change is a new version.
+      - before="${CI_COMMIT_BEFORE_SHA:-}"
+      # A first push on a new branch reports an all-zero before-sha, and a shallow clone may not carry the
+      # range at all. Step down: the reported range, then HEAD~1..HEAD, then - in a depth-1 clone where no
+      # parent exists - the tip commit alone. Never a vacuous empty range.
+      - |
+        head_sha="$(git rev-parse HEAD)"
+        range="${before}..${head_sha}"
+        if [ -z "$before" ] || ! git cat-file -e "${before}^{commit}" 2>/dev/null; then
+          if git log -1 --format=%H HEAD~1 >/dev/null 2>&1; then
+            range="HEAD~1..HEAD"
+            echo "NOTE CI_COMMIT_BEFORE_SHA (${CI_COMMIT_BEFORE_SHA:-unset}) is not in this clone; judging $range"
+          else
+            range="HEAD"
+            echo "NOTE no resolvable parent commit (shallow clone); judging the tip commit only"
+          fi
+        fi
+      - git log --name-only --diff-filter=DM "$range" -- database/migrations
+      - test -z "$(git log --name-only --diff-filter=DM "$range" -- database/migrations)" || {
+          echo "FATAL a migration under database/migrations was modified or deleted above.";
+          echo "That version has already run wherever it is deployed, so the edit is invisible there and the";
+          echo "live schema keeps the original definition. Restore the file and write a NEW migration that";
+          echo "undoes and reapplies the change (see 00014 for the shape).";
+          exit 1;
+        }
+
   - name: build-binaries
     image: docker.io/library/golang:1.26
     depends_on: [test]
