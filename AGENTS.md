@@ -43,10 +43,16 @@ The generated Camry code calls generic runtime/query code from the `github.com/i
 
 So when you check "how is Camry going": `needs tracking` rows sitting around forever is expected terminal state, not backlog. `recording` should be only the live segments (one high-res + one low-res per camera). A persistent set of `detecting` low-res rows alongside a roughly-equal pile of `needs detection` high-res rows means workers were killed mid-inference (pod restarts/node reboots) rather than a throughput problem — check `kubectl get pods -l app=object-detector` start times against those rows' `started_at`. Expired-lease rows come back to the detector on its own claim (no more than `CLAIM_LEASE_SECONDS` after the death) and the hourly `video-fix` job mirrors the finished work onto high-res siblings, so a *persistent* pile means the workers are not claiming at all. `./tmp/detector_queue.sh` reports claimable / leased / stuck / high-res pile, head-of-line lag, and arrival vs service per hour.
 
-Two CronJobs in namespace `camry` run off the same configmap `prune`:
+Three CronJobs in namespace `camry`; `prune` and `video-fix` share configmap `prune`, `timeline-refresh` has its own:
 
 - **`prune`** (daily, `30 1 * * *`) deletes `/srv/media` files and `track`/`detection`/`audio_event`/`video` rows, VACUUMs/ANALYZEs, then applies `fix.sql`. Every window reads one number - `RETENTION_DAYS` in ConfigMap `config` (home-ops `2947516`) - so media and rows cannot drift (see the retention section below).
 - **`video-fix`** (hourly, `15 * * * *`) applies `fix.sql` and drops leaked publications. No media deletes, no VACUUM.
+
+**All three CronJobs carry `spec.timezone: Australia/Perth`,** so the schedules are Perth wall time, not UTC: `prune 30 1 * * *` fires at **17:30Z**, `timeline-refresh 7 * * * *` at **:07Z**, `video-fix 15 * * * *` at **:15Z** (verified from `.status.lastScheduleTime`). Reading a prune log at 17:30Z and wondering why the manifest says 01:30 is the same Perth-vs-UTC trap as the segment file names.
+
+**The container name `prune-database-and-restart-api` is stale, not a TODO.** That container runs `prune.sql` → `vacuum.sql` → `fix.sql` and contains no `kubectl`; the API restart and the leaked-publication sweep live in `video-fix`, which is what mounts `drop_leaked_publications.sh` (and that script *does* call `kubectl get pods -l app=api`). Do not add a restart to the nightly to make the name accurate.
+
+**A healthy `prune` night looks like nothing happened - and `UPDATE 1` is not a delete.** First scheduled run on the new spec (`prune-29896890`, 2026-11-04 17:30:00Z, Complete in 119 s): media container matched zero files and printed `prune-media: /srv/media is 47% used after the delete`; DB container logged `SET`, `DELETE 0` ×4 (detection, audio_event, track, video), `UPDATE 1` ×3, `VACUUM`, `ANALYZE`, `BEGIN`, `UPDATE 0`, `COMMIT`. The three `UPDATE 1`s are `prune.sql`'s tail - three single-row `updated_at = now()` touches on the newest `detection`, `video` and `camera` row, after all deletes (the deletes are ordered detection → audio_event → track → video so each can still join its video row). Their purpose is **not stated in the manifest**; nothing in `internal/`, `pkg/` or `frontend/src` reads `updated_at` ordering, so treat them as load-bearing-until-proven and ask before removing them. A red `prune` Job now means something real: the find broke, the mount crossed 90%, or `ON_ERROR_STOP=1` caught an SQL error that used to exit 0.
 
 ## Timeline projections, and why migrations are append-only
 
