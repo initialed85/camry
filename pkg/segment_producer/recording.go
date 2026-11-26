@@ -78,13 +78,8 @@ func (r *recording) updateCamera(ctx context.Context, tx pgx.Tx, timestamp time.
 	// Refreshing is how we keep the claim, so it is only ever allowed while we own the fence. A
 	// producer that has lost the camera stops here instead of stamping its claim back on over the
 	// one that took it.
-	owned, err := r.fence.owns(ctx)
-	if err != nil {
+	if err := r.fence.ensure(ctx); err != nil {
 		return err
-	}
-	if !owned {
-		log.Printf("warning: no longer own the claim on camera %s", r.camera.ID)
-		return errClaimLost
 	}
 
 	r.camera.LastSeen = timestamp

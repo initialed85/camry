@@ -173,6 +173,64 @@ Runtime numbers (side-gate fixture, 384×640, conf 0.33, CPU): PyTorch `yolo26n.
 
 Claims (`POST /api/object-detector-claim-video`) are serialized by a transaction-scoped `pg_advisory_xact_lock` retried up to `timeout_seconds`, so a claim lock never outlives its connection: deleting pods cannot clear a "stuck" claim lock. Nothing claims `object_tracker_claimed_until` (the detector stamps it with `now` at completion), so the tracker claim endpoints stay inert.
 
+## Segment producer: one camera per process, and the fence is the claim
+
+`Run()` (`pkg/segment_producer/segment_producer.go`) claims **exactly one camera for the lifetime of
+the process**: the claim loop `break`s as soon as it acquires one, and both recordings (high-res and
+low-res) of that camera share the claim. So coverage equals the number of live producer processes,
+and **home-ops keeps `replicas >= cameras + 1`** so a spare exists for a new or orphaned camera. A
+process never returns to the claim loop while it is running, which is what made 12 hours of dark
+footage possible.
+
+Two things prove ownership, and they are not the same thing:
+
+- **The lease** is `camera.segment_producer_claimed_until` (now + `DURATION_SECONDS + 2s`), refreshed
+  by `updateCamera` on every open/update/save while the producer is writing. An expired lease means
+  "nobody has written here for a while", and it is what the claim loop filters on (`< now()`,
+  ordered `DESC` so the most recently active camera is picked up first).
+- **The fence** (`pkg/segment_producer/claim.go`) is a `pg_try_advisory_lock(1377, high32(camera
+  uuid))` **session-scoped** lock held on a dedicated pool connection. It is the single-writer
+  guarantee: the lease can be stale while a producer is still alive and writing (a slow segment), and
+  only the lock says "stop, someone else owns this camera now". Class `1377` = `1337 + 40`, this
+  workload's own namespace.
+
+**A Postgres restart destroys every fence at once** — session-scoped locks die with their
+connections, and the producers do not. That is the 2026-11-26 incident: `postgres-0` was OOMKilled
+(exit 137, 6 Gi limit) at 06:58:36Z, the spare re-claimed Front Door 5 s later, and the three older
+pods kept running for **12 hours** without a fence — one of them (`segment-producer-1`) opening
+Front Door's segment pattern alongside the producer that legitimately owned it, the exact
+double-write the fence exists to prevent. Recovery was manual (`kubectl delete pod
+segment-producer-0/-1/-2`, never the holder; fresh processes re-claim within ~5 s and their startup
+`CleanupStaleTempFiles` reclaimed ~33k leaked `*.mp4.tmp`, ~1.9 TiB).
+
+So ownership is now verified **on a timer, independently of saving**: `fenceWatch` calls
+`claimFence.ensure()` every `FENCE_VERIFY_SECONDS` (default 15, keep it well under
+`DURATION_SECONDS`) and `errClaimLost` is terminal — the recording's ffmpeg is cancelled, `run()`
+returns, `Run()` cancels the sibling recording and exits, the container restarts and re-claims.
+`ensure()` distinguishes the two ways a probe can fail: a probe that *answers* "not yours" means
+another producer took the camera and we stop; a probe that *errors* means our session died, the lock
+went with it, and the camera is free again — so it re-takes it on a fresh connection and costs one
+segment rather than the camera. Transient database errors keep recording. `updateCamera` uses the same
+`ensure()` path, so a producer whose session died mid-segment heals instead of failing every save
+forever (that was the second half of the incident: 16 saves against ~2,530 opens in 12 h).
+
+The pgx detail that makes this work: a connection whose session died must be **`Hijack()`ed and
+`Close()`d, never `Release()`d** — the pool hands a released-but-dead connection straight back to the
+next `Acquire`, and `Hijack` panics on one that is already detached. `claimFence` therefore keeps
+`conn == nil` for "no session to prove anything with" and only `drop()` clears it.
+
+**Liveness signals to alarm on** (measured 2026-11-26, all three dark cameras): `video` rows per hour
+per camera should be ~120 (60 segments × high + low); stalled producers logged ~2,500
+`watchdog timeout` / `stopping command` lines each in 12 h (one every ~17 s) and `invoking onOpen` :
+`invoking onSave` ≈ 2,533 : 16, while the healthy pod logged **zero** watchdog lines and 677 : 676.
+A single exit-then-restart is now the *expected* recovery for a lost fence — alarm on repeats, not on
+one restart.
+
+Do **not** use `camera.last_seen` for segment liveness: `pkg/stream_producer/stream_producer.go:360`,
+`:400` and `:438` write it too, so it stays fresh while a camera records nothing — Side Gate and
+Driveway both read `last_seen 18:58:39Z` after 12 dark hours. The columns only the segment producer
+writes are `segment_producer_claimed_until` and `video` rows.
+
 ## Local frontend browser validation
 
 Use this workflow for frontend changes that need a real browser, especially video/media UI:

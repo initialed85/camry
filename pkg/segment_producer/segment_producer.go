@@ -349,6 +349,47 @@ func runCommand(
 	return nil
 }
 
+// fenceVerifyInterval is how often a recording proves it still owns its camera. It is a var so a
+// test can shrink it; Run() sets it from FENCE_VERIFY_SECONDS. It has to be well under
+// DURATION_SECONDS, because the other way a producer learns it lost the camera is the next save.
+var fenceVerifyInterval = 15 * time.Second
+
+// fenceWatch keeps the fence alive for as long as a recording runs, and returns errClaimLost when
+// it cannot. Saving a segment also proves ownership, but only a producer that is *saving* ever
+// finds out that way: the 2026-11-26 Postgres restart left three producers running against streams
+// they could no longer write, quietly opening files for cameras another producer had re-claimed,
+// because nothing checked the fence between saves.
+func fenceWatch(
+	ctx context.Context,
+	interval time.Duration,
+	cameraID uuid.UUID,
+	ensure func(context.Context) error,
+) error {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			err := ensure(ctx)
+			if err == nil {
+				continue
+			}
+
+			// Transient database trouble is not a reason to stop writing: our own session may
+			// be fine, and ffmpeg is producing segments. Only losing the fence is terminal.
+			if !errors.Is(err, errClaimLost) {
+				log.Printf("warning: verifying the fence on camera %s: %v", cameraID, err)
+				continue
+			}
+
+			return err
+		}
+	}
+}
+
 func run(
 	ctx context.Context,
 	cancel context.CancelFunc,
@@ -359,6 +400,7 @@ func run(
 	destinationPath string,
 	cameraID uuid.UUID,
 	isLowRes bool,
+	ensureFence func(context.Context) error,
 	onOpen func(string, float64, time.Time) error,
 	onUpdate func(string, float64, time.Time) error,
 	onSave func(string, float64, time.Time) error,
@@ -380,6 +422,15 @@ func run(
 		<-signals
 		cancel()
 		log.Printf("shutting down...")
+	}()
+
+	claimLost := make(chan error, 1)
+
+	go func() {
+		if err := fenceWatch(ctx, fenceVerifyInterval, cameraID, ensureFence); err != nil {
+			claimLost <- err
+			cancel()
+		}
 	}()
 
 retry:
@@ -404,6 +455,13 @@ retry:
 		time.Sleep(time.Second * 1)
 	}
 
+	select {
+	case err := <-claimLost:
+		log.Printf("claim on camera %s is gone; not writing any more segments", cameraID)
+		return err
+	default:
+	}
+
 	return nil
 }
 
@@ -426,6 +484,14 @@ func Run() error {
 	destinationPath, err := internal.GetEnvironment("DESTINATION_PATH", false, internal.Ptr("./"))
 	if err != nil {
 		return err
+	}
+
+	fenceVerifySeconds, err := internal.GetEnvironment("FENCE_VERIFY_SECONDS", false, internal.Ptr(15))
+	if err != nil {
+		return err
+	}
+	if fenceVerifySeconds > 0 {
+		fenceVerifyInterval = time.Duration(fenceVerifySeconds) * time.Second
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -706,6 +772,15 @@ func Run() error {
 				destinationPath,
 				camera.ID,
 				thisRecording.isLowRes,
+				// The fence is one connection, and the high-res and low-res recordings of a camera
+				// share it, so every probe goes through the same lock the save path uses: pgx
+				// connections do not carry two conversations at once.
+				func(ctx context.Context) error {
+					cameraMu.Lock()
+					defer cameraMu.Unlock()
+
+					return fence.ensure(ctx)
+				},
 				thisRecording.onOpen,
 				thisRecording.onUpdate,
 				thisRecording.onSave,

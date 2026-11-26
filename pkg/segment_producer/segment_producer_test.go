@@ -1,10 +1,15 @@
 package segment_producer
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/initialed85/camry/pkg/helpers"
@@ -129,5 +134,79 @@ func TestClaimLockKey(t *testing.T) {
 	}
 	if claimLockKey(a) == claimLockKey(b) {
 		t.Fatalf("claimLockKey collides between %v and %v", a, b)
+	}
+}
+
+func TestFenceWatch(t *testing.T) {
+	cameraID := uuid.New()
+
+	// Losing the fence is terminal, and the error is the one the recording loop reads instead of
+	// retrying, so a producer that no longer owns its camera stops writing its files.
+	lost := make(chan error, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go func() {
+		lost <- fenceWatch(ctx, time.Millisecond, cameraID, func(context.Context) error {
+			return fmt.Errorf("another producer holds it: %w", errClaimLost)
+		})
+	}()
+
+	select {
+	case err := <-lost:
+		if !errors.Is(err, errClaimLost) {
+			t.Fatalf("fenceWatch = %v, want errClaimLost", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("fenceWatch never reported the lost fence")
+	}
+
+	tests := []struct {
+		name  string
+		probe func(*atomic.Int32) func(context.Context) error
+	}{
+		{
+			name: "healthy fence",
+			probe: func(ticks *atomic.Int32) func(context.Context) error {
+				return func(context.Context) error {
+					ticks.Add(1)
+					return nil
+				}
+			},
+		},
+		{
+			// Losing our session to a blip is not a reason to stop recording a camera nobody
+			// else can take while we still hold it.
+			name: "transient database error",
+			probe: func(ticks *atomic.Int32) func(context.Context) error {
+				return func(context.Context) error {
+					ticks.Add(1)
+					return errors.New("connection reset by peer")
+				}
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var ticks atomic.Int32
+
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+
+			go func() {
+				done <- fenceWatch(ctx, time.Millisecond, cameraID, test.probe(&ticks))
+			}()
+
+			time.Sleep(100 * time.Millisecond)
+			cancel()
+
+			if err := <-done; err != nil {
+				t.Fatalf("fenceWatch = %v, want nil", err)
+			}
+			if got := ticks.Load(); got < 10 {
+				t.Fatalf("fenceWatch checked the fence %v times in 100ms, want at least 10", got)
+			}
+		})
 	}
 }
