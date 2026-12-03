@@ -210,3 +210,76 @@ func TestFenceWatch(t *testing.T) {
 		})
 	}
 }
+
+// TestRunCommandPropagatesReaderError guards the systemic defect behind the stuck
+// segment-producer incident: when the reader goroutine exits with a handler error
+// (e.g. a lost claim), runCommand must return that error to the retry loop rather
+// than swallow it. The loop used to see a quiet run and respawn the command forever,
+// and the only terminal signal - the fence lost - could never reach it.
+func TestRunCommandPropagatesReaderError(t *testing.T) {
+	tmpDir := t.TempDir()
+	fake := filepath.Join(tmpDir, "fake-ffmpeg.sh")
+	script := `#!/bin/sh
+printf 'Opening '\''/tmp/fake_segment.mp4.tmp'\'' for writing\r\n'
+exec sleep 300
+`
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	realExecutable := executable
+	realWatchdog := watchdogTimeout
+	executable = fake
+	watchdogTimeout = time.Hour
+	defer func() {
+		executable = realExecutable
+		watchdogTimeout = realWatchdog
+	}()
+
+	claimLost := fmt.Errorf("no longer own the claim on camera abc: %w", errClaimLost)
+
+	err := runCommand(
+		context.Background(),
+		[]string{},
+		func(string, float64, time.Time) error { return claimLost },
+		func(string, float64, time.Time) error { return nil },
+		func(string, float64, time.Time) error { return nil },
+	)
+	if err == nil {
+		t.Fatal("runCommand returned nil; the reader's error was not propagated")
+	}
+	if !errors.Is(err, errClaimLost) {
+		t.Fatalf("runCommand error = %v, want it to wrap errClaimLost", err)
+	}
+	if !strings.Contains(err.Error(), "onOpen") {
+		t.Fatalf("runCommand error = %v, want it to name the handler that failed", err)
+	}
+}
+
+// TestRunCommandSurfacesCommandFailure covers the retry-able case: ffmpeg itself
+// dying (or being unable to start) must surface its own error, not a nil from the
+// reader path, so the retry loop logs it and respawns.
+func TestRunCommandSurfacesCommandFailure(t *testing.T) {
+	realExecutable := executable
+	realWatchdog := watchdogTimeout
+	executable = "/nonexistent/ffmpeg"
+	watchdogTimeout = time.Hour
+	defer func() {
+		executable = realExecutable
+		watchdogTimeout = realWatchdog
+	}()
+
+	err := runCommand(
+		context.Background(),
+		[]string{},
+		func(string, float64, time.Time) error { return nil },
+		func(string, float64, time.Time) error { return nil },
+		func(string, float64, time.Time) error { return nil },
+	)
+	if err == nil {
+		t.Fatal("runCommand returned nil for a command that could not be started")
+	}
+	if strings.Contains(err.Error(), "errClaimLost") {
+		t.Fatalf("runCommand error = %v, want command failure, not claim loss", err)
+	}
+}

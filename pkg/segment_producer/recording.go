@@ -2,9 +2,11 @@ package segment_producer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -117,14 +119,25 @@ func (r *recording) onOpen(filePath string, _ float64, _ time.Time) error {
 		IsLowRes:  r.isLowRes,
 	}
 	if err := r.video.Insert(r.ctx, tx, false, false); err != nil {
+		// The insert never committed: the in-memory row is stale. Drop it so the
+		// next cycle starts a fresh row instead of marking a stale one failed.
+		r.video = nil
 		return err
 	}
 
 	if err := r.updateCamera(r.ctx, tx, internal.GetNow()); err != nil {
+		// Same as above: the insert was rolled back with the transaction, so the
+		// row does not exist. Drop the stale in-memory pointer either way - an
+		// in-flight video whose row is missing would be marked failed forever.
+		r.video = nil
 		return err
 	}
 
-	return tx.Commit(r.ctx)
+	if err := tx.Commit(r.ctx); err != nil {
+		r.video = nil
+		return err
+	}
+	return nil
 }
 
 func (r *recording) onUpdate(_ string, fileSize float64, timestamp time.Time) error {
@@ -147,6 +160,9 @@ func (r *recording) onUpdate(_ string, fileSize float64, timestamp time.Time) er
 		return err
 	}
 	if err := r.updateCamera(r.ctx, tx, timestamp); err != nil {
+		if errors.Is(err, errClaimLost) {
+			r.video = nil
+		}
 		return err
 	}
 
@@ -161,24 +177,21 @@ func (r *recording) onSave(filePath string, fileSize float64, timestamp time.Tim
 		return fmt.Errorf("assertion failed: there should be a Video in-flight that we can update")
 	}
 
+	// The segment closes before the database knows: the row must not point at a file
+	// that does not exist, so the file is only renamed to its final name AFTER the
+	// transaction commits. The filename itself is pure path math and is derived here.
+	finalPath := finalPathFor(filePath)
+	_, fileName := filepath.Split(finalPath)
+	ext := filepath.Ext(fileName)
+	thumbnailPath := strings.TrimSuffix(finalPath, ext) + ".jpg"
+
 	tx, err := r.db.Begin(r.ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(r.ctx) }()
 
-	// The segment is closed, so it moves to its final name here and nowhere else.
-	finalPath, err := finalizeSegment(filePath)
-	if err != nil {
-		return fmt.Errorf("failed to finalize segment %v: %v", filePath, err)
-	}
-	filePath = finalPath
-
-	_, fileName := filepath.Split(filePath)
 	r.video.FileName = fileName
-
-	ext := filepath.Ext(fileName)
-	thumbnailPath := fmt.Sprintf("%v.jpg", filePath[:len(filePath)-len(ext)])
 	if err := helpers.GenerateThumbnail(filePath, thumbnailPath); err == nil {
 		_, thumbnailName := filepath.Split(thumbnailPath)
 		r.video.ThumbnailName = djangolang_helpers.Ptr(thumbnailName)
@@ -195,14 +208,30 @@ func (r *recording) onSave(filePath string, fileSize float64, timestamp time.Tim
 	r.video.EndedAt = djangolang_helpers.Ptr(timestamp)
 	r.video.Status = djangolang_helpers.Ptr("needs detection")
 	if err := r.video.Update(r.ctx, tx, false); err != nil {
+		if errors.Is(err, errClaimLost) {
+			r.video = nil
+		}
 		return err
 	}
 	if err := r.updateCamera(r.ctx, tx, timestamp); err != nil {
+		if errors.Is(err, errClaimLost) {
+			r.video = nil
+		}
 		return err
 	}
 
 	if err := tx.Commit(r.ctx); err != nil {
+		if errors.Is(err, errClaimLost) {
+			r.video = nil
+		}
 		return err
+	}
+
+	// Only now is the segment visible at its final name. A file-adjacent failure is
+	// logged and swallowed: the row already says "needs detection" and the operator
+	// can see the temp file, but the row is never left claiming a non-existent file.
+	if _, err := finalizeSegment(filePath); err != nil {
+		log.Printf("warning: failed to finalize segment %v: %v", filePath, err)
 	}
 	r.video = nil
 	return nil

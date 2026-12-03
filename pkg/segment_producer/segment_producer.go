@@ -25,10 +25,16 @@ import (
 	djangolang_helpers "github.com/initialed85/djangolang/pkg/helpers"
 )
 
-const (
+// executable and watchdogTimeout are vars, not consts, so a test can swap the ffmpeg binary
+// for a script that emits one frame of output: runCommand's error propagation is the behaviour
+// the regression test covers, and the watchdog timeout must not turn the test into a
+// 30-second wait.
+var (
 	executable      = "ffmpeg"
 	watchdogTimeout = time.Second * 30
+)
 
+const (
 	// ffmpeg writes each segment under this suffix and the producer renames it away when the
 	// segment is closed, so a segment is only ever visible at its final name once it is complete.
 	tempFileSuffix = helpers.TempFileSuffix
@@ -210,7 +216,11 @@ func runCommand(
 	lastLine := internal.GetNow()
 	lastUpdate := internal.GetNow()
 
-	var readErr error
+	// readErr carries the reader's handler failure to the caller. It is written by the
+	// reader goroutine and read by the main goroutine after it exits, so it must be a channel,
+	// not a plain variable, and it must be %w-wrapped or the claim-lost error can never
+	// reach the retry loop.
+	readErrChan := make(chan error, 1)
 
 	go func() {
 		thisFilePath := ""
@@ -226,7 +236,6 @@ func runCommand(
 
 			b, err := r.ReadBytes(byte('\r'))
 			if err != nil {
-				readErr = err
 				return
 			}
 
@@ -245,7 +254,7 @@ func runCommand(
 					log.Printf("invoking onUpdate(%s, %f, %s)", thisFilePath, fileSize, lastLine)
 					err = onUpdate(thisFilePath, fileSize, lastLine)
 					if err != nil {
-						readErr = fmt.Errorf("failed to invoke onUpdate(%s, %f, %s): %v", thisFilePath, fileSize, lastLine, err)
+						readErrChan <- fmt.Errorf("failed to invoke onUpdate(%s, %f, %s): %w", thisFilePath, fileSize, lastLine, err)
 						return
 					}
 
@@ -271,7 +280,7 @@ func runCommand(
 				log.Printf("invoking onSave(%s, %f, %s)", lastFilePath, fileSize, lastLine)
 				err = onSave(lastFilePath, fileSize, lastLine)
 				if err != nil {
-					readErr = fmt.Errorf("failed to invoke onSave(%s, %f, %s): %v", lastFilePath, fileSize, lastLine, err)
+					readErrChan <- fmt.Errorf("failed to invoke onSave(%s, %f, %s): %w", lastFilePath, fileSize, lastLine, err)
 					return
 				}
 			}
@@ -280,7 +289,7 @@ func runCommand(
 			log.Printf("invoking onOpen(%s, %f, %s)", thisFilePath, fileSize, lastLine)
 			err = onOpen(thisFilePath, fileSize, lastLine)
 			if err != nil {
-				readErr = fmt.Errorf("failed to invoke onOpen(%s, %f, %s): %v", lastFilePath, fileSize, lastLine, err)
+				readErrChan <- fmt.Errorf("failed to invoke onOpen(%s, %f, %s): %w", thisFilePath, fileSize, lastLine, err)
 				return
 			}
 
@@ -299,8 +308,9 @@ func runCommand(
 			default:
 			}
 
-			now := internal.GetNow()
-			watchdogAge := now.Sub(lastLine)
+			mu.Lock()
+			watchdogAge := internal.GetNow().Sub(lastLine)
+			mu.Unlock()
 			if watchdogAge > watchdogTimeout {
 				log.Printf("watchdog timeout at %v", watchdogAge)
 				cancel()
@@ -318,35 +328,37 @@ func runCommand(
 			err := cmd.Run()
 			if err != nil {
 				return fmt.Errorf(
-					"command %v %v failed; err: %v",
+					"command %v %v failed; err: %w",
 					executable,
 					strings.Join(arguments, " "),
 					err,
-				)
-			}
-
-			if readErr != nil {
-				return fmt.Errorf(
-					"command %v %v failed during read; err: %v",
-					executable,
-					strings.Join(arguments, " "),
-					readErr,
 				)
 			}
 			return nil
 		}()
 	}()
 
+	// The reader exiting is the most useful signal: its error is the reason the segment
+	// pipeline stopped, and the retry loop below needs it to tell a lost claim (terminal)
+	// from a crashed ffmpeg (retryable). The watchdog path only waits briefly for the
+	// reader to publish an error before giving up, so it cannot hang on a handler that
+	// is still blocking.
 	select {
-	case <-ctx.Done():
-		break
+	case err := <-readErrChan:
+		return err
 	case err := <-errs:
 		if err != nil {
 			return err
 		}
+		return nil
+	case <-ctx.Done():
+		select {
+		case err := <-readErrChan:
+			return err
+		case <-time.After(time.Second):
+			return nil
+		}
 	}
-
-	return nil
 }
 
 // fenceVerifyInterval is how often a recording proves it still owns its camera. It is a var so a
