@@ -27,6 +27,14 @@
 #      react-scripts frontend builds fighting for the same cores and thrashing the same layer cache. Each
 #      node keeps its own warm cache instead; ocnus-ci-1 starts cold for camry, which costs one slow first
 #      run (the ubuntu base pull and the apt/ffmpeg layers) and nothing after it.
+#
+#      NOTE (2026-12-03, CI-node outage): ocnus-ci-1 (192.168.1.211), ocnus-ci-2 (192.168.1.212) and
+#      beefcake-ci-2 (192.168.1.214) all refused port 2375 for the publish, which is what killed
+#      build-and-push instantly on the first command. Only beefcake-ci-1 (192.168.1.213) answered.
+#      DOCKER_HOST below is re-pointed at docker-beefcake-ci-1:2375 while the outage lasts - the only
+#      healthy node - and is an explicit, revertable host-level re-route, not a change to the
+#      pipeline contract. Once the dead nodes are back, restoring the default ocnus-ci-1 line is a one-line
+#      change. The `test` and `compile-binaries` steps don't touch the daemon and are unchanged.
 #   4. `deploy-home-ops` is the plugin: clone home-ops, `kustomize edit set image` on
 #      clusters/dev/applications/camry/kustomization.yaml, refuse to push a tree that does not render or a
 #      tag the rendered tree does not reference, commit that one file, push through a retry loop. Argo's
@@ -87,7 +95,7 @@ steps:
     privileged: true
     depends_on: [compile-binaries]
     environment:
-      DOCKER_HOST: tcp://docker-ocnus-ci-1:2375
+      DOCKER_HOST: tcp://docker-beefcake-ci-1:2375
     backend_options:
       kubernetes:
         secrets:
