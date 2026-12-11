@@ -96,8 +96,33 @@ steps:
     privileged: true
     depends_on: [build-binaries]
     environment:
-      DOCKER_HOST: tcp://docker-ocnus-ci-2:2375
+      # Candidate daemons, most-preferred first. This lane's own node (docker-ocnus-ci-2) is preferred so
+      # the gate and ./build.yaml's publisher keep separate daemons; while it is down the step falls back
+      # to any reachable node instead of failing the whole gate on an infra outage. 2026-12-03: ocnus-ci-1,
+      # ocnus-ci-2 and beefcake-ci-2 all refused :2375 (fleet-wide CI-node outage) and this step exited 1
+      # for that reason while every non-docker step in the same pipeline passed. ./build.yaml's publisher
+      # is already re-pointed at docker-beefcake-ci-1 (camry 77976a6), and slopyphus runs both its lanes
+      # on beefcake-ci-1, so the node sharing this fallback can cause during an outage is a pattern the
+      # fleet already accepts.
+      DOCKER_HOST_CANDIDATES: tcp://docker-ocnus-ci-2:2375 tcp://docker-beefcake-ci-1:2375
     commands:
+      # Pick the first daemon that answers, and export it for the rest of the step. Exporting across
+      # commands works because every command of a step runs in one shell session - see the migrations
+      # step above, which reads `before` from an earlier command. Fail loudly when nothing is reachable:
+      # that is an outage, not a Dockerfile regression, and the two must not look alike in a log.
+      - |
+        picked=""
+        for host in $DOCKER_HOST_CANDIDATES; do
+          if docker -H "$host" version >/dev/null 2>&1; then picked="$host"; break; fi
+        done
+        if [ -z "$picked" ]; then
+          echo "FATAL no reachable CI docker daemon among: $DOCKER_HOST_CANDIDATES"
+          echo "That is a fleet CI-node outage, not a Dockerfile regression - see home-ops"
+          echo "clusters/dev/_deployed/deployed.yaml (expose-docker-api-for-woodpecker)."
+          exit 1
+        fi
+        export DOCKER_HOST="$picked"
+        echo "build-images: using DOCKER_HOST=$picked"
       - docker version
       # Build only, and under a camry-ci/ name that cannot be confused with the published
       # initialed85/camry-* tags. This proves the four Dockerfiles still consume what build-binaries made;
